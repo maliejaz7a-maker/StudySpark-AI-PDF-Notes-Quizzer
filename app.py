@@ -129,6 +129,15 @@ st.markdown(
 # -----------------------------------------------------------------------------
 # Helper Functions
 # -----------------------------------------------------------------------------
+DEFAULT_GROQ_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+]
+
+EXCLUDED_MODEL_KEYWORDS = ("whisper", "orpheus", "guard", "safeguard")
+
+
 def get_groq_api_key() -> Tuple[Optional[str], bool]:
     """Load GROQ_API_KEY from Streamlit secrets if configured."""
     try:
@@ -138,6 +147,31 @@ def get_groq_api_key() -> Tuple[Optional[str], bool]:
     except Exception:
         pass
     return None, False
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_available_groq_models(api_key: str) -> List[str]:
+    """Fetch active chat models available to the user's Groq API key."""
+    if not api_key:
+        return DEFAULT_GROQ_MODELS
+    try:
+        client = Groq(api_key=api_key)
+        response = client.models.list()
+        models = [
+            m.id
+            for m in getattr(response, "data", [])
+            if getattr(m, "id", None)
+            and not any(kw in m.id.lower() for kw in EXCLUDED_MODEL_KEYWORDS)
+        ]
+        if not models:
+            return DEFAULT_GROQ_MODELS
+
+        # Put recommended models first if present
+        preferred = [m for m in DEFAULT_GROQ_MODELS if m in models]
+        others = sorted([m for m in models if m not in preferred])
+        return preferred + others
+    except Exception:
+        return DEFAULT_GROQ_MODELS
 
 
 def extract_text_from_pdf(uploaded_file) -> str:
@@ -157,8 +191,20 @@ def trim_content(text: str, max_chars: int = 18000) -> str:
     return cleaned[:max_chars]
 
 
+def parse_json_safely(raw_text: str) -> Dict[str, Any]:
+    """Extract and parse JSON even if wrapped in markdown code fences."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if match:
+        cleaned = match.group(0)
+    return json.loads(cleaned)
+
+
 def generate_summary(api_key: str, model: str, study_text: str) -> str:
-    """Generate a structured, colorful-friendly study guide from notes."""
+    """Generate a structured study guide from notes."""
     client = Groq(api_key=api_key)
     prompt = (
         "Turn the following study material into a clear, engaging study guide.\n"
@@ -192,7 +238,7 @@ def generate_quiz(
     prompt = (
         f"Create a {difficulty}-level multiple-choice quiz with exactly {num_questions} questions "
         "based strictly on the study material below.\n"
-        "Return ONLY valid JSON with this exact structure:\n"
+        "Return ONLY valid JSON with no extra text, using this exact structure:\n"
         "{\n"
         '  "questions": [\n'
         "    {\n"
@@ -206,21 +252,33 @@ def generate_quiz(
         f"STUDY MATERIAL:\n{trim_content(study_text)}"
     )
 
-    completion = client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": "You are an expert exam question writer. Always output valid JSON only.",
-            },
-            {"role": "user", "content": prompt},
-        ],
-        response_format={"type": "json_object"},
-        temperature=0.5,
-        max_tokens=2048,
-    )
-    raw = completion.choices[0].message.content
-    data = json.loads(raw)
+    messages = [
+        {
+            "role": "system",
+            "content": "You are an expert exam question writer. Always output valid JSON only.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+
+    try:
+        completion = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            response_format={"type": "json_object"},
+            temperature=0.5,
+            max_tokens=2048,
+        )
+    except Exception:
+        # Fallback if a selected model doesn't support response_format
+        completion = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.5,
+            max_tokens=2048,
+        )
+
+    raw = completion.choices[0].message.content or ""
+    data = parse_json_safely(raw)
     questions = data.get("questions", [])
     if not isinstance(questions, list) or not questions:
         raise ValueError("Groq returned an empty quiz. Please try again.")
@@ -290,10 +348,12 @@ with st.sidebar:
         if not groq_api_key:
             st.info("Enter your Groq API key here or add `GROQ_API_KEY` in Streamlit Secrets.")
 
+    available_models = fetch_available_groq_models(groq_api_key or "")
     groq_model = st.selectbox(
         "Groq Model",
-        options=["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        options=available_models,
         index=0,
+        help="Automatically populated with active models on your Groq account.",
     )
 
     st.divider()
@@ -403,13 +463,12 @@ if st.session_state.study_text:
         if st.session_state.quiz_questions:
             questions = st.session_state.quiz_questions
             with st.form("quiz_form"):
-                user_answers = {}
                 for idx, q in enumerate(questions):
                     st.markdown(
                         f'<div class="quiz-card"><div class="quiz-q-title">Q{idx + 1}. {q["question"]}</div></div>',
                         unsafe_allow_html=True,
                     )
-                    user_answers[idx] = st.radio(
+                    st.radio(
                         f"Select answer for Q{idx + 1}",
                         options=q["options"],
                         index=None,
@@ -426,7 +485,11 @@ if st.session_state.study_text:
                 for idx, q in enumerate(questions):
                     chosen = st.session_state.get(f"quiz_q_{idx}")
                     correct_idx = int(q.get("answer_index", 0))
-                    correct_opt = q["options"][correct_idx] if 0 <= correct_idx < len(q["options"]) else q["options"][0]
+                    correct_opt = (
+                        q["options"][correct_idx]
+                        if 0 <= correct_idx < len(q["options"])
+                        else q["options"][0]
+                    )
 
                     if chosen == correct_opt:
                         score += 1
